@@ -1,0 +1,35 @@
+# Teleop configuration
+
+server:
+  host: 0.0.0.0
+  port: 14555            # LAN UDP port for laptop -> jetson teleop
+  client_timeout_s: 0.5  # deadman: stop if no packet from client
+
+keyboard:
+  # Normalized step per keypress/hold tick
+  surge_step: 0.4        # forward/back
+  sway_step: 0.4         # lateral
+  heave_step: 0.5        # up/down
+  yaw_step: 0.4          # yaw
+  tick_hz: 20
+
+controller:
+  # Used by laptop client (pygame)
+  deadzone: 0.12
+  axis_map:
+    surge: 1        # left stick Y (inverted)
+    sway: 0         # left stick X
+    yaw: 3          # right stick X
+    heave: 4        # right stick Y (inverted) / trigger axis depending on pad
+  invert:
+    surge: true
+    sway: false
+    yaw: false
+    heave: true
+  buttons:
+    arm: 7          # start
+    disarm: 6       # back/select
+    mode_depth_hold: 0  # A
+    mode_manual: 1      # B
+    estop: 4        # LB (deadman/estop style; hold to enable motion if configured)
+  deadman_button: 5     # RB - must be held to send motion

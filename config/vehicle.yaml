@@ -1,0 +1,54 @@
+# Pilla vehicle configuration
+# Pixhawk CubeOrange+ (ArduSub) connected over USB to Jetson
+
+vehicle:
+  name: pilla-auv
+  frame: vectored-8        # FRAME_CONFIG=7 on ArduSub (8 thrusters, 45 deg)
+  thrusters: 8
+
+mavlink:
+  # Prefer stable by-id path. Fallback to /dev/ttyACM0.
+  port: /dev/serial/by-id/usb-CubePilot_CubeOrange+_3E0026000D51333233343437-if00
+  fallback_port: /dev/ttyACM0
+  baud: 115200
+  source_system: 255
+  source_component: 190
+  heartbeat_timeout_s: 3.0
+
+safety:
+  command_timeout_s: 0.4       # stop/hold if no command within this window
+  depth_max_m: 2.0             # pool safety limit
+  depth_min_m: -0.2
+  battery_min_v: 13.0          # adjust for your pack
+  arm_require_heartbeat: true
+
+control:
+  default_mode_manual: ALT_HOLD   # ALT_HOLD/DEPTH_HOLD on ArduSub; STABILIZE also ok
+  default_mode_mission: ALT_HOLD
+  rc_neutral: 1500
+  rc_min: 1100
+  rc_max: 1900
+  # RC channel mapping (ArduSub defaults): 1 roll,2 pitch,3 throttle,4 yaw,5 forward,6 lateral
+  channels:
+    roll: 1
+    pitch: 2
+    throttle: 3
+    yaw: 4
+    forward: 5
+    lateral: 6
+  # Normalized command [-1,1] -> RC delta from neutral
+  scale:
+    roll: 300
+    pitch: 300
+    throttle: 300
+    yaw: 300
+    forward: 300
+    lateral: 300
+
+mission:
+  # Dead-reckoned straight-line calibration (NO DVL). Tune in pool.
+  forward_speed_mps_estimate: 0.3
+  forward_rc: 1650            # RC value used for "straight" during timed legs
+  yaw_rate_dps_estimate: 30.0
+  depth_tolerance_m: 0.10
+  depth_settle_s: 2.0

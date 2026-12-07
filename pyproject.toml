@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pilla"
+version = "0.1.0"
+description = "Pilla - Autonomous Underwater Vehicle control framework for Pixhawk (ArduSub) + Jetson"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "pymavlink>=2.4.40",
+  "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+teleop = ["pygame>=2.5"]
+perception = ["numpy>=1.24", "opencv-python>=4.8"]
+train = ["ultralytics>=8.0"]
+dev = ["pytest>=7.0"]
+
+[project.scripts]
+pilla = "pilla.ui.cli:main"
+pilla-teleop-client = "pilla.control.gamepad_client:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pilla*"]

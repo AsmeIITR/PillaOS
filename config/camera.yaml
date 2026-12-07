@@ -1,0 +1,26 @@
+# CSI IMX477 camera config (Jetson)
+
+camera:
+  source: csi
+  sensor_id: 0
+  width: 1280
+  height: 720
+  fps: 30
+  flip_method: 0
+  # GStreamer pipeline template for nvarguscamerasrc (Jetson)
+  pipeline: >
+    nvarguscamerasrc sensor-id={sensor_id} !
+    video/x-raw(memory:NVMM), width={width}, height={height}, framerate={fps}/1 !
+    nvvidconv flip-method={flip_method} !
+    video/x-raw, format=BGRx !
+    videoconvert !
+    video/x-raw, format=BGR !
+    appsink drop=1 max-buffers=1
+
+detector:
+  backend: ultralytics      # ultralytics | tensorrt | onnx
+  model_path: models/gate.pt
+  conf: 0.35
+  iou: 0.45
+  classes: ["gate"]
+  input_size: 640
