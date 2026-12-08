@@ -10,6 +10,7 @@ readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
   "pymavlink>=2.4.40",
+  "pyserial>=3.5",
   "pyyaml>=6.0",
 ]
 

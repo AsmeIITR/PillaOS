@@ -22,14 +22,21 @@ def run_preflight(state: VehicleState, config: dict, *, require_disarmed: bool =
     def add(name: str, ok: bool, detail: str = ""):
         checks.append({"name": name, "ok": bool(ok), "detail": detail})
 
-    add("heartbeat", state.age_s() < float(safety.get("heartbeat_timeout_s", 3.0)), f"age={state.age_s():.2f}s")
+    hb_timeout = float(safety.get("heartbeat_timeout_s", config.get("mavlink", {}).get("heartbeat_timeout_s", 3.0)))
+    add("heartbeat", state.age_s() < hb_timeout, f"age={state.age_s():.2f}s")
+    add("connected", state.connected, f"connected={state.connected}")
     add("mode_known", state.mode not in ("", "UNKNOWN"), state.mode)
     add("pressure", state.pressure_mbar > 100, f"{state.pressure_mbar:.2f} mbar")
     add("depth_sane", state.depth_m > float(safety.get("depth_min_m", -5.0)) and state.depth_m < float(safety.get("depth_max_m", 100.0)), f"{state.depth_m:.2f} m")
 
     batt_min = float(safety.get("battery_min_v", 0.0))
+    require_battery = bool(safety.get("require_battery", True))
     if state.battery_v < 2.0:
-        add("battery", False if batt_min > 0 else True, f"{state.battery_v:.2f}V (no valid battery reading; check BATT_* / power) ")
+        # Implausible reading: no battery monitor / USB-only bench power.
+        if require_battery:
+            add("battery", False, f"{state.battery_v:.2f}V (no valid battery reading; check BATT_* / power) ")
+        else:
+            add("battery", True, f"{state.battery_v:.2f}V (invalid reading ignored: require_battery=false)")
     elif batt_min > 0:
         add("battery", state.battery_v >= batt_min, f"{state.battery_v:.2f}V >= {batt_min:.2f}V")
     else:

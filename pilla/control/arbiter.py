@@ -42,19 +42,24 @@ class CommandArbiter:
         return self._apply_limits(intent)
 
     def _apply_limits(self, intent: MotionIntent) -> MotionIntent:
-        # Conservative defaults; tune in config later.
-        lim = self.cfg.get("limits", {})
-        for axis, default in (("surge", 0.7), ("sway", 0.6), ("heave", 0.6), ("yaw", 0.5), ("roll", 0.4), ("pitch", 0.4)):
-            m = float(lim.get(axis, default))
-            v = getattr(intent, axis)
-            setattr(intent, axis, max(-m, min(m, v)))
-        return intent
+        return apply_axis_limits(intent, self.cfg)
 
     def to_rc(self, intent: MotionIntent) -> dict[int, int]:
         return intent_to_rc_override(intent, self.cfg.get("control", {}))
 
     def neutral(self) -> dict[int, int]:
         return neutral_rc(self.cfg.get("control", {}))
+
+
+def apply_axis_limits(intent: MotionIntent, config: dict) -> MotionIntent:
+    """Apply configured axis limits without mutating the input intent."""
+    lim = config.get("limits", {})
+    out = MotionIntent(**intent.to_dict())
+    for axis, default in (("surge", 0.7), ("sway", 0.6), ("heave", 0.6), ("yaw", 0.5), ("roll", 0.4), ("pitch", 0.4)):
+        m = float(lim.get(axis, default))
+        v = getattr(out, axis)
+        setattr(out, axis, max(-m, min(m, v)))
+    return out
 
 
 def depth_safety_clamp(intent: MotionIntent, state: VehicleState, config: dict) -> MotionIntent:
@@ -70,3 +75,13 @@ def depth_safety_clamp(intent: MotionIntent, state: VehicleState, config: dict) 
         out.heave = 0.0
         out.source = out.source + "+depth_min"
     return out
+
+
+def safe_intent(intent: MotionIntent, state: VehicleState, config: dict) -> MotionIntent:
+    """Shared safety path: axis limits plus depth-window clamp.
+
+    Every manual, teleop and mission command should pass through this before
+    being converted to RC override.
+    """
+    out = apply_axis_limits(intent, config)
+    return depth_safety_clamp(out, state, config)

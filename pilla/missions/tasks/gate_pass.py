@@ -4,9 +4,11 @@ import time
 from typing import Any
 
 from pilla.comms.commands import intent_to_rc_override, neutral_rc
+from pilla.control.arbiter import safe_intent
 from pilla.core.log import get_logger
 from pilla.core.types import MotionIntent
 from pilla.missions.engine import MissionEngine, StepResult
+from pilla.safety.preflight import run_preflight
 from pilla.perception.camera import Camera
 from pilla.perception.detector import Detector
 from pilla.perception.gate_detector import pick_gate_detection
@@ -36,6 +38,11 @@ class GatePassMission:
             self.bridge.clear_rc_override()
         except Exception:
             pass
+        # Never leave the vehicle armed and coasting after a mission/abort.
+        try:
+            self.bridge.disarm(force=False)
+        except Exception:
+            pass
 
     def run(self) -> int:
         detector = Detector(self.ccfg.get("detector", {}))
@@ -48,6 +55,9 @@ class GatePassMission:
         timeout_s = float(self.vcfg.get("mission", {}).get("gate_timeout_s", 120.0))
 
         def step() -> StepResult:
+            pre = run_preflight(self.bridge.get_state(), self.vcfg)
+            if not pre.ok:
+                return StepResult(False, f"preflight failed: {pre.summary()}")
             self.bridge.set_mode(self.vcfg.get("control", {}).get("default_mode_mission", "ALT_HOLD"))
             time.sleep(1.0)
             self.bridge.arm(force=False)
@@ -75,6 +85,7 @@ class GatePassMission:
                         self.safe_stop()
                         return StepResult(False, "gate not found")
 
+                    intent = safe_intent(intent, self.bridge.get_state(), self.vcfg)
                     self.bridge.send_rc_override(intent_to_rc_override(intent, self.control_cfg))
                     self.log.info("phase=%s found=%s conf=%.2f area=%.3f ex=%.2f ey=%.2f", phase, target.found, target.confidence, target.area_norm, target.cx_norm, target.cy_norm)
 

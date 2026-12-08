@@ -4,6 +4,7 @@ import time
 from typing import Any
 
 from pilla.comms.commands import intent_to_rc_override, neutral_rc
+from pilla.control.arbiter import safe_intent
 from pilla.core.log import get_logger
 from pilla.core.types import MotionIntent
 from pilla.missions.engine import MissionEngine, StepResult
@@ -55,14 +56,16 @@ class DepthLineReturnMission:
 
     def _send_intent(self, surge=0.0, sway=0.0, heave=0.0, yaw=0.0) -> None:
         intent = MotionIntent(surge=surge, sway=sway, heave=heave, yaw=yaw, source="mission")
+        intent = safe_intent(intent, self.bridge.get_state(), self.cfg)
         ov = intent_to_rc_override(intent, self.control_cfg)
+        neutral = int(self.control_cfg.get("rc_neutral", 1500))
         # For timed straight legs we allow direct RC override of forward/yaw channels for clarity.
         if surge != 0.0:
             fch = int(self.control_cfg.get("channels", {}).get("forward", 5))
-            ov[fch] = self.forward_rc if surge > 0 else (3000 - self.forward_rc)
+            ov[fch] = self.forward_rc if surge > 0 else (2 * neutral - self.forward_rc)
         if yaw != 0.0:
             ych = int(self.control_cfg.get("channels", {}).get("yaw", 4))
-            ov[ych] = self.yaw_rc if yaw > 0 else (3000 - self.yaw_rc)
+            ov[ych] = self.yaw_rc if yaw > 0 else (2 * neutral - self.yaw_rc)
         self.bridge.send_rc_override(ov)
 
     def _hold_neutral(self, seconds: float) -> StepResult:
@@ -116,34 +119,40 @@ class DepthLineReturnMission:
     def step_forward_leg(self, label: str) -> StepResult:
         t0 = time.time()
         while time.time() - t0 < self.forward_duration_s:
-            # keep depth hold active via mode; nudge depth if drifting
+            # keep depth hold active via mode; nudge depth if drifting.
+            # depth_m is positive-down, heave is positive-up, so the correction
+            # must be the negative of (target - measured).
             s = self.bridge.get_state()
             depth_err = self.target_depth_m - float(s.depth_m)
-            heave = max(-0.2, min(0.2, depth_err * 1.0))
+            heave = max(-0.2, min(0.2, -depth_err * 1.0))
             self._send_intent(surge=1.0, heave=heave)
             time.sleep(0.1)
         self._hold_neutral(1.0)
         return StepResult(True, f"{label} done ({self.forward_duration_s:.1f}s @ rc={self.forward_rc})")
 
     def step_yaw_180(self) -> StepResult:
-        # Dead-reckoned yaw by time. For better accuracy, use heading feedback from state.
+        # Use heading feedback, accumulating wrapped yaw deltas so crossing
+        # +/-pi does not reset the measured turn.
+        def wrap_pi(a: float) -> float:
+            while a > 3.141592653589793:
+                a -= 2 * 3.141592653589793
+            while a < -3.141592653589793:
+                a += 2 * 3.141592653589793
+            return a
+
         s0 = self.bridge.get_state()
-        start_yaw = s0.yaw_rad
-        target_delta = 3.14159  # 180 deg
+        prev_yaw = float(s0.yaw_rad)
+        accumulated = 0.0
+        target_delta = 3.141592653589793  # 180 deg
         t0 = time.time()
-        # Prefer heading feedback
         while time.time() - t0 < 20.0:
             s = self.bridge.get_state()
-            # yaw_rad is continuous-ish; compute wrapped delta
-            delta = (s.yaw_rad - start_yaw)
-            # normalize to [-pi, pi] accumulated
-            while delta > 3.14159:
-                delta -= 2 * 3.14159
-            while delta < -3.14159:
-                delta += 2 * 3.14159
-            if abs(delta) >= target_delta * 0.90:
+            current_yaw = float(s.yaw_rad)
+            accumulated += wrap_pi(current_yaw - prev_yaw)
+            prev_yaw = current_yaw
+            if abs(accumulated) >= target_delta * 0.90:
                 self._hold_neutral(1.0)
-                return StepResult(True, f"yaw rotated ~{abs(delta)*57.3:.0f} deg")
+                return StepResult(True, f"yaw rotated ~{abs(accumulated)*57.3:.0f} deg")
             self._send_intent(yaw=0.35)
             time.sleep(0.1)
         # fallback to timed

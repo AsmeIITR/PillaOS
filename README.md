@@ -86,6 +86,8 @@ Code: `pilla/perception/detector.py`, `pilla/perception/gate_detector.py`, `pill
 ### 7. Safety & diagnostics
 - `doctor`: connection/sensor/config checks
 - `preflight`: arm/readiness checks (heartbeat, mode, pressure, depth sanity, battery, GPS note)
+- `depth-check`: reports whether ArduSub detected an external water depth sensor
+- `motor-test`: spins each thruster one at a time (props off) to verify wiring and direction
 - Command watchdog (neutral on timeout)
 - LAN client timeout (neutral when no packets)
 - Depth/limit clamps in arbiter (foundation)
@@ -112,11 +114,12 @@ pilla/
     camera.yaml           # IMX477 CSI pipeline + detector config
   pilla/
     comms/                # MAVLink bridge and RC/command mapping
-    control/              # terminal teleop, LAN teleop, arbiter, gamepad client
+    control/              # terminal teleop, LAN teleop, arbiter, gamepad client, motor test
     core/                 # config/types/log utilities
     missions/             # mission engine + tasks
     perception/           # camera, detector, gate logic, visual servo
     safety/               # preflight, watchdog
+    sensors/              # depth sensor presence/health checks
     training/             # dataset checks / training helpers
     ui/                   # CLI
   models/                 # model files (not committed)
@@ -147,7 +150,7 @@ pilla/
 ### On Jetson (vehicle)
 
 ```bash
-cd /home/asme/pilla
+cd /home/asme/PillaOS
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
@@ -185,7 +188,9 @@ Key fields:
 - `safety.command_timeout_s`: neutral/stop timeout
 - `safety.depth_max_m`: pool depth safety cap
 - `safety.battery_min_v`: minimum battery voltage for preflight
-- `control.channels`: ArduSub RC channel mapping
+- `safety.require_battery`: fail preflight on an invalid/low battery (set `false` only for USB-power, props-off bench tests)
+- `limits.*`: per-axis command clamps applied to every control source
+- `control.channels`: ArduSub RC channel mapping (must match live `RCMAP_*`)
 - `control.scale`: normalized command to RC PWM delta
 - `mission.*`: dead-reckoning and depth tuning
 
@@ -215,7 +220,7 @@ mavlink:
 
 ## Usage
 
-Run from the repo root (`/home/asme/pilla`).
+Run from the repo root (`/home/asme/PillaOS`).
 
 You can use either:
 
@@ -244,8 +249,32 @@ PYTHONPATH=. python3 -m pilla.ui.cli doctor
 PYTHONPATH=. python3 -m pilla.ui.cli preflight
 ```
 
-- `doctor`: checks MAVLink device, heartbeat, mode, pressure, basic params, OpenCV presence
+- `doctor`: checks MAVLink device, heartbeat, mode, pressure, basic params, depth sensor, OpenCV presence
 - `preflight`: readiness checks before arming/mission
+
+### Check the depth sensor
+
+`status` shows a depth/pressure reading, but the Cube's **internal** barometer also
+produces one. To find out whether ArduSub actually detected an **external water
+depth sensor** (e.g. Blue Robotics Bar30/Bar02):
+
+```bash
+PYTHONPATH=. python3 -m pilla.ui.cli depth-check
+PYTHONPATH=. python3 -m pilla.ui.cli depth-check --listen 5
+```
+
+It reads `BARO_PRIMARY`, `BARO1/2/3_DEVID`, `BARO_EXT_BUS`, `BARO_PROBE_EXT`,
+`SURFACE_DEPTH`, watches `SCALED_PRESSURE` / `SCALED_PRESSURE2` /
+`SCALED_PRESSURE3`, and prints a verdict:
+
+- **PRESENT** — `BARO_PRIMARY != 0`: ArduSub selected an external water sensor as the depth source.
+- **UNCERTAIN** — an external barometer exists (`BARO2/3_DEVID`) but `BARO_PRIMARY = 0`:
+  it was not classified as a water sensor (wrong wiring/type or probe settings).
+- **NOT DETECTED** — only the onboard barometer was found.
+
+Exit codes: `0` present, `1` not detected, `2` uncertain.
+
+`pilla doctor` also prints a one-line depth-sensor warning.
 
 ### Arm / disarm / mode
 
@@ -319,6 +348,39 @@ Default mapping (see `config/teleop.yaml`, adjust for your controller):
 Safety:
 - If deadman is not held, motion is zeroed.
 - If network packets stop, Jetson server times out and sends neutral.
+
+### Motor test (bench only, PROPS OFF)
+
+Spins each thruster **one at a time** so you can verify wiring, order, and direction.
+
+```bash
+# Show the plan without connecting or spinning anything
+PYTHONPATH=. python3 -m pilla.ui.cli motor-test --dry-run
+
+# Test all 8 motors at 10% for 2 s each
+PYTHONPATH=. python3 -m pilla.ui.cli motor-test
+
+# Pick motors, lower throttle, shorter runs
+PYTHONPATH=. python3 -m pilla.ui.cli motor-test --motors 1,3,5-8 --throttle 7 --duration 1.5
+```
+
+Options:
+- `--motors` — `1-8`, `1,3,5`, or omit for all (default numbering is 1..N)
+- `--index-base {0,1}` — `1` (default) maps motor 1 to raw output 0; use `0` to send raw indices directly
+- `--throttle` — percent (default `motor_test.throttle_pct` in `config/vehicle.yaml`, 10%)
+- `--duration` / `--settle` / `--rate` — seconds per motor, stop time between motors, command rate
+- `--force-arm` — only if normal arming fails
+- `--yes` — skip the interactive `YES` confirmation
+- `--dry-run` — plan only
+
+What it does:
+1. Asks you to remove props and type `YES` (unless `--yes`).
+2. Arms the vehicle (ArduSub requires armed for `DO_MOTOR_TEST`).
+3. Sends `MAV_CMD_DO_MOTOR_TEST` via `COMMAND_INT` at 10 Hz for each motor.
+4. Sends zero throttle between motors, then disarms in a `finally` block (also on Ctrl+C).
+
+> ArduSub stops the test if commands are more than 0.5 s apart, disarms, and enforces a
+> 10 second cooldown. If you interrupt a run, wait ~10 s before retrying.
 
 ### Run hardcoded missions
 
@@ -458,6 +520,7 @@ Before bench test (props off):
 - Confirm `pilla status` and `pilla doctor`
 - Confirm correct mode changes
 - Confirm arm/disarm works
+- Run `pilla motor-test` and confirm each numbered thruster spins in the expected direction
 - Confirm teleop commands produce expected RC override behavior
 - Confirm E-stop works
 
@@ -482,6 +545,21 @@ Before pool test:
 - Verify power module wiring/calibration
 - Check ArduSub params: `BATT_MONITOR`, `BATT_VOLT_MULT`, `BATT_VOLT_PIN`, etc.
 - `preflight`/`doctor` will flag this by design
+
+### Depth reading looks valid but there is no external depth sensor
+
+- The onboard barometer alone can produce a small depth/pressure reading.
+- Run `pilla depth-check`. `PRESENT` requires `BARO_PRIMARY != 0` (ArduSub selected an external water sensor).
+- If it says `UNCERTAIN`, check the sensor wiring and `BARO_PROBE_EXT` / `BARO_EXT_BUS`; the barometer was detected but not classified as a water sensor.
+- In the water, ArduSub emits `Depth sensor is not connected.` when you select a depth-hold mode if no water sensor is present.
+
+### Motor test does not spin anything
+
+- Confirm props are off and the vehicle is armed (`pilla status`).
+- A hardware safety switch must be disarmed/pressed before ArduSub allows a motor test.
+- A failed attempt triggers a 10 second cooldown; wait and retry.
+- Try `--index-base 0` if your firmware addresses raw output indices (motor 1 = raw 0).
+- If normal arming fails on USB bench power, use the main battery or `--force-arm` with props off.
 
 ### Teleop does nothing
 - Confirm vehicle is armed and in an appropriate mode (`ALT_HOLD`/`MANUAL`)

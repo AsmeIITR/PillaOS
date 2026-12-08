@@ -99,14 +99,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     try:
         s = bridge.get_state()
         batt_min = float(cfg.get("safety", {}).get("battery_min_v", 0.0))
+        require_battery = bool(cfg.get("safety", {}).get("require_battery", True))
         if s.battery_v < 2.0:
-            batt_ok = batt_min <= 0
-            batt_detail = f"{s.battery_v:.2f}V (no valid battery reading; check BATT_* / power) min {batt_min:.1f}V"
+            batt_ok = not require_battery
+            batt_detail = f"{s.battery_v:.2f}V (invalid/USB power; require_battery={require_battery})"
         else:
             batt_ok = s.battery_v >= batt_min if batt_min > 0 else s.battery_v > 0
             batt_detail = f"{s.battery_v:.2f}V (min {batt_min:.1f}V)"
         checks = [
-            ("heartbeat", s.age_s() < 3.0, f"age={s.age_s():.2f}s"),
+            ("heartbeat", s.age_s() < float(cfg.get("mavlink", {}).get("heartbeat_timeout_s", 3.0)), f"age={s.age_s():.2f}s"),
             ("mode", s.mode not in ("UNKNOWN", ""), s.mode),
             ("battery_voltage", batt_ok, batt_detail),
             ("pressure", s.pressure_mbar > 0, f"{s.pressure_mbar:.2f}mbar"),
@@ -126,6 +127,26 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 log.warning("[WARN] param %s: no response", p)
             else:
                 log.info("[OK] param %s=%s", p, v)
+
+        # Depth sensor presence (ArduSub only uses an external barometer when
+        # it is classified as a water pressure sensor and set primary).
+        baro_primary = bridge.fetch_param("BARO_PRIMARY", timeout=2.0)
+        baro2 = bridge.fetch_param("BARO2_DEVID", timeout=2.0)
+        baro3 = bridge.fetch_param("BARO3_DEVID", timeout=2.0)
+        if baro_primary is None:
+            log.warning("[WARN] depth sensor: BARO_PRIMARY unavailable")
+        elif int(round(baro_primary)) != 0:
+            log.info("[OK] depth sensor: external barometer active (BARO_PRIMARY=%s)", baro_primary)
+        elif (baro2 or 0) != 0 or (baro3 or 0) != 0:
+            log.warning(
+                "[WARN] depth sensor: external baro detected but not primary "
+                "(BARO2_DEVID=%s BARO3_DEVID=%s BARO_PRIMARY=%s)",
+                baro2,
+                baro3,
+                baro_primary,
+            )
+        else:
+            log.warning("[WARN] depth sensor: no external sensor detected (onboard baro only)")
     finally:
         bridge.close()
 
@@ -245,6 +266,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         return 2
     finally:
         try:
+            bridge.send_rc_override(neutral_rc(cfg.get("control", {})))
+        except Exception:
+            pass
+        try:
+            bridge.disarm(force=False)
+        except Exception:
+            pass
+        try:
             bridge.clear_rc_override()
         except Exception:
             pass
@@ -278,6 +307,81 @@ def cmd_preflight(args: argparse.Namespace) -> int:
             print(f"[{mark}] {c['name']}: {c['detail']}")
         print(f"preflight: {res.summary()}")
         return 0 if res.ok else 1
+    finally:
+        bridge.close()
+
+
+def cmd_depth_check(args: argparse.Namespace) -> int:
+    setup_logging(args.log_level)
+    cfg = _load_vehicle(args.config)
+    bridge = _bridge_from_cfg(cfg)
+    try:
+        from pilla.sensors.depth_check import check_depth_sensor, format_depth_report
+
+        result = check_depth_sensor(bridge, listen_s=args.listen)
+        print(format_depth_report(result))
+        present = result.get("present")
+        if present is True:
+            return 0
+        if present is None:
+            return 2
+        return 1
+    finally:
+        bridge.close()
+
+
+def cmd_motor_test(args: argparse.Namespace) -> int:
+    setup_logging(args.log_level)
+    cfg = _load_vehicle(args.config)
+    from pilla.control.motor_test import MotorTestPlan, parse_motor_list, run_motor_test
+
+    count = int(cfg.get("vehicle", {}).get("thrusters", 8))
+    mt_cfg = cfg.get("motor_test", {}) or {}
+    index_base = int(args.index_base)
+    throttle = args.throttle if args.throttle is not None else float(mt_cfg.get("throttle_pct", 10.0))
+    duration = args.duration if args.duration is not None else float(mt_cfg.get("duration_s", 2.0))
+    rate = args.rate if args.rate is not None else float(mt_cfg.get("rate_hz", 10.0))
+    settle = args.settle if args.settle is not None else float(mt_cfg.get("settle_s", 0.6))
+
+    try:
+        motors = parse_motor_list(args.motors, count=count, index_base=index_base)
+        plan = MotorTestPlan(
+            motors=motors,
+            throttle_pct=throttle,
+            duration_s=duration,
+            rate_hz=rate,
+            settle_s=settle,
+            index_base=index_base,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return 2
+
+    print(plan.describe())
+    print()
+    print("!!! REMOVE ALL PROPELLERS BEFORE RUNNING A MOTOR TEST !!!")
+    print()
+
+    if args.dry_run:
+        print("Dry run: no connection, no arming, no motor output.")
+        return 0
+
+    if not args.yes:
+        try:
+            answer = input("Type YES to arm the vehicle and spin these motors: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer != "YES":
+            print("Aborted.")
+            return 3
+
+    bridge = _bridge_from_cfg(cfg)
+    try:
+        return run_motor_test(
+            bridge,
+            plan,
+            force_arm=args.force_arm,
+        )
     finally:
         bridge.close()
 
@@ -404,6 +508,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("preflight", help="Run preflight safety checks")
     s.set_defaults(func=cmd_preflight)
+
+    s = sub.add_parser("depth-check", help="Check whether an external depth sensor is detected")
+    s.add_argument("--listen", type=float, default=3.0, help="Seconds to listen for barometer messages")
+    s.set_defaults(func=cmd_depth_check)
+
+    s = sub.add_parser("motor-test", help="Spin each motor one-by-one (PROPS OFF)")
+    s.add_argument("--motors", default=None, help="Motor numbers, e.g. '1-8' or '1,3,5' (default: all)")
+    s.add_argument("--throttle", type=float, default=None, help="Throttle percent (default: config, 10%%)")
+    s.add_argument("--duration", type=float, default=None, help="Seconds per motor (default: config, 2s)")
+    s.add_argument("--rate", type=float, default=None, help="Command rate in Hz (default: config, 10Hz)")
+    s.add_argument("--settle", type=float, default=None, help="Stop/settle seconds between motors (default: 0.6s)")
+    s.add_argument("--index-base", type=int, choices=(0, 1), default=1, help="Motor numbering base (default: 1)")
+    s.add_argument("--force-arm", action="store_true", help="Use forced arming if normal arming fails")
+    s.add_argument("--yes", action="store_true", help="Skip the interactive PROPS-OFF confirmation")
+    s.add_argument("--dry-run", action="store_true", help="Show the plan only; do not connect, arm or spin")
+    s.set_defaults(func=cmd_motor_test)
 
     s = sub.add_parser("camera-check", help="Open CSI camera and capture test frame")
     s.add_argument("--camera-config", default=str(ROOT / "config" / "camera.yaml"))

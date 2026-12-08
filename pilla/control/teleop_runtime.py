@@ -4,6 +4,7 @@ import signal
 import time
 
 from pilla.comms.commands import intent_to_rc_override, neutral_rc
+from pilla.control.arbiter import safe_intent
 from pilla.control.teleop_server import TeleopServer
 from pilla.core.log import get_logger
 from pilla.core.types import MotionIntent
@@ -60,6 +61,8 @@ class TeleopRuntime:
                 if not st.get("active"):
                     intent = MotionIntent(source="no-client")
 
+                # Shared safety path: axis limits + depth window clamp.
+                intent = safe_intent(intent, self.bridge.get_state(), self.vcfg)
                 ov = intent_to_rc_override(intent, control_cfg)
                 self.bridge.send_rc_override(ov)
                 watchdog.kick()

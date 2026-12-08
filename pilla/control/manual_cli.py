@@ -8,6 +8,7 @@ import time
 import tty
 
 from pilla.comms.commands import intent_to_rc_override, neutral_rc
+from pilla.control.arbiter import safe_intent
 from pilla.core.log import get_logger
 from pilla.core.types import MotionIntent
 from pilla.safety.watchdog import CommandWatchdog
@@ -39,6 +40,13 @@ def run_terminal_teleop(bridge, vehicle_cfg: dict) -> int:
     watchdog = CommandWatchdog(timeout_s=float(vehicle_cfg.get("safety", {}).get("command_timeout_s", 0.4)), on_timeout=safe_neutral, name="teleop_watchdog")
     watchdog.start()
 
+    def report_state(prefix: str) -> None:
+        try:
+            s = bridge.get_state()
+            log.info("%s armed=%s mode=%s", prefix, s.armed, s.mode)
+        except Exception as e:
+            log.error("state read failed: %s", e)
+
     def on_sig(_s, _f):
         nonlocal running
         running = False
@@ -48,6 +56,7 @@ def run_terminal_teleop(bridge, vehicle_cfg: dict) -> int:
 
     print("Pilla teleop. w/s surge, a/d sway, i/k heave, j/l yaw, space stop, r arm, f disarm, m ALT_HOLD, n MANUAL, e estop, +/- speed, q quit")
     print("Safety: keep props off for bench test. Neutral sent when keys stop or on timeout.")
+    report_state("Current state:")
 
     try:
         tty.setcbreak(fd)
@@ -83,24 +92,34 @@ def run_terminal_teleop(bridge, vehicle_cfg: dict) -> int:
                     log.info("Arm requested")
                     try:
                         bridge.arm(force=False)
+                        time.sleep(1.2)
+                        report_state("After arm:")
                     except Exception as e:
                         log.error("arm failed: %s", e)
                 elif ch == 'f':
                     log.info("Disarm requested")
                     try:
                         bridge.disarm(force=False)
+                        time.sleep(1.2)
+                        report_state("After disarm:")
                     except Exception as e:
                         log.error("disarm failed: %s", e)
                 elif ch == 'm':
                     bridge.set_mode("ALT_HOLD")
+                    time.sleep(0.8)
+                    report_state("After mode:")
                 elif ch == 'n':
                     bridge.set_mode("MANUAL")
+                    time.sleep(0.8)
+                    report_state("After mode:")
                 elif ch == 'e':
                     log.warning("E-STOP")
                     intent = MotionIntent(source="keyboard")
                     safe_neutral()
                     try:
                         bridge.disarm(force=True)
+                        time.sleep(1.2)
+                        report_state("After E-STOP:")
                     except Exception:
                         pass
                 elif ch in ('+', '='):
@@ -115,7 +134,8 @@ def run_terminal_teleop(bridge, vehicle_cfg: dict) -> int:
                 intent = MotionIntent(source="keyboard")
 
             if now - last_send >= 0.1:
-                bridge.send_rc_override(intent_to_rc_override(intent, control_cfg))
+                safe = safe_intent(intent, bridge.get_state(), vehicle_cfg)
+                bridge.send_rc_override(intent_to_rc_override(safe, control_cfg))
                 watchdog.kick()
                 last_send = now
         return 0

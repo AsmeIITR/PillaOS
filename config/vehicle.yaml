@@ -14,13 +14,38 @@ mavlink:
   source_system: 255
   source_component: 190
   heartbeat_timeout_s: 3.0
+  # Pilla emits its own GCS heartbeat so ArduSub's GCS failsafe
+  # (FS_GCS_ENABLE=2, 5 s) does not treat the companion as lost.
+  heartbeat_period_s: 1.0
 
 safety:
   command_timeout_s: 0.4       # stop/hold if no command within this window
   depth_max_m: 2.0             # pool safety limit
   depth_min_m: -0.2
+  # Requires the main battery. USB-only bench power reports ~0.24 V, so
+  # preflight intentionally fails until the vehicle battery is connected.
+  # Set require_battery: false ONLY for props-off bench testing on USB power.
+  require_battery: true
   battery_min_v: 13.0          # adjust for your pack
   arm_require_heartbeat: true
+
+# Hard limits applied to every control source before it reaches the RC layer.
+limits:
+  surge: 0.7
+  sway: 0.6
+  heave: 0.6
+  yaw: 0.5
+  roll: 0.4
+  pitch: 0.4
+
+# Bench-only individual thruster test (`pilla motor-test`).
+# Props MUST be removed. ArduSub requires arming, so this command arms,
+# spins one motor at a time, then stops and disarms.
+motor_test:
+  throttle_pct: 10.0      # keep low on the bench
+  duration_s: 2.0         # seconds per motor
+  rate_hz: 10.0           # ArduSub stops the test if commands are >0.5 s apart
+  settle_s: 0.6           # zero-throttle time between motors
 
 control:
   default_mode_manual: ALT_HOLD   # ALT_HOLD/DEPTH_HOLD on ArduSub; STABILIZE also ok
@@ -28,10 +53,12 @@ control:
   rc_neutral: 1500
   rc_min: 1100
   rc_max: 1900
-  # RC channel mapping (ArduSub defaults): 1 roll,2 pitch,3 throttle,4 yaw,5 forward,6 lateral
+  # Match the live RCMAP_* values on this Cube:
+  # RCMAP_PITCH=1, RCMAP_ROLL=2, RCMAP_THROTTLE=3, RCMAP_YAW=4,
+  # RCMAP_FORWARD=5, RCMAP_LATERAL=6
   channels:
-    roll: 1
-    pitch: 2
+    roll: 2
+    pitch: 1
     throttle: 3
     yaw: 4
     forward: 5
