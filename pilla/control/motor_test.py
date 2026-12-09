@@ -44,8 +44,29 @@ DEFAULT_RATE_HZ = 10.0
 AUTONOMOUS_MODES = {"AUTO", "GUIDED", "CIRCLE", "POSHOLD", "SURFTRAK"}
 
 
+def power_to_ardusub_pct(power_pct: float, *, reverse: bool = False) -> float:
+    """Convert user power percent to ArduSub motor-test throttle percent.
+
+    ArduSub maps 0..100% linearly across RC min..max:
+      0%   -> RC min  (full reverse)
+      50%  -> RC mid  (neutral / stop)
+      100% -> RC max  (full forward)
+
+    A user asking for "10% throttle" expects ~10% power, not near-full-reverse.
+    This helper maps 0..100 power to 50..100 (forward) or 50..0 (reverse).
+    """
+    power = max(0.0, min(100.0, float(power_pct)))
+    delta = power / 2.0
+    return 50.0 - delta if reverse else 50.0 + delta
+
+
 def motor_test_command(raw_motor: int, throttle_pct: float) -> dict[str, Any]:
-    """Build the keyword arguments for ``MAVLinkBridge.send_command_int``."""
+    """Build the keyword arguments for ``MAVLinkBridge.send_command_int``.
+
+    ``throttle_pct`` is the ArduSub motor-test percent: 0=full reverse,
+    50=neutral, 100=full forward. Use :func:`power_to_ardusub_pct` for a
+    human-friendly power percentage.
+    """
     return {
         "command": MAV_CMD_DO_MOTOR_TEST,
         "param1": float(raw_motor),
@@ -114,12 +135,13 @@ class MotorTestPlan:
     rate_hz: float = DEFAULT_RATE_HZ
     settle_s: float = 0.6
     index_base: int = 1
+    reverse: bool = False
 
     def __post_init__(self) -> None:
         if not self.motors:
             raise ValueError("motor list is empty")
         if not (0.0 < self.throttle_pct <= 100.0):
-            raise ValueError("throttle must be in (0, 100] percent")
+            raise ValueError("throttle power must be in (0, 100] percent")
         if self.duration_s <= 0.0:
             raise ValueError("duration must be > 0 seconds")
         if self.settle_s < 0.0:
@@ -131,12 +153,18 @@ class MotorTestPlan:
     def raw_index(self, motor: int) -> int:
         return int(motor) - int(self.index_base)
 
+    @property
+    def ardusub_throttle_pct(self) -> float:
+        """ArduSub MOTOR_TEST_THROTTLE_PERCENT value (50 = neutral)."""
+        return power_to_ardusub_pct(self.throttle_pct, reverse=self.reverse)
+
     def describe(self) -> str:
+        direction = "reverse" if self.reverse else "forward"
         lines = [
             "Motor test plan (PROPS MUST BE REMOVED)",
             f"  motors      : {', '.join(str(m) for m in self.motors)}",
             f"  raw indices : {', '.join(str(self.raw_index(m)) for m in self.motors)}",
-            f"  throttle    : {self.throttle_pct:g}%",
+            f"  power       : {self.throttle_pct:g}% {direction} (ArduSub motor-test {self.ardusub_throttle_pct:g}%, 50=stop)",
             f"  duration    : {self.duration_s:g}s per motor",
             f"  rate        : {self.rate_hz:g} Hz",
             f"  settle      : {self.settle_s:g}s between motors",
@@ -163,7 +191,7 @@ class _AckTracker:
                 text = text.decode("utf-8", errors="ignore")
             text = str(text)
             low = text.lower()
-            if any(k in low for k in ("motor", "arm", "disarm", "safety", "depth", "throttle")):
+            if any(k in low for k in ("motor", "arm", "disarm", "safety", "depth", "throttle", "failsafe", "lost", "manual")):
                 with self._lock:
                     self.texts.append(text)
 
@@ -188,11 +216,17 @@ def _hold(
     rate_hz: float,
     clock: Callable[[], float],
     sleep: Callable[[float], None],
+    keepalive: Callable[[], None] | None = None,
 ) -> None:
     """Send the same motor test frame repeatedly for ``duration_s``."""
     period = 1.0 / max(MIN_SAFE_RATE_HZ, float(rate_hz))
     end = clock() + max(0.0, float(duration_s))
     while True:
+        if keepalive is not None:
+            try:
+                keepalive()
+            except Exception:  # noqa: BLE001 - keepalive must not kill the test
+                pass
         bridge.send_command_int(**motor_test_command(raw_motor, throttle_pct))
         now = clock()
         remaining = end - now
@@ -209,23 +243,33 @@ def _stop_motors(
     clock: Callable[[], float],
     sleep: Callable[[float], None],
     rounds: int = 3,
+    keepalive: Callable[[], None] | None = None,
 ) -> None:
-    """Send zero throttle to the tested motors a few times."""
+    """Send neutral/stop to the tested motors a few times.
+
+    For ArduSub MOTOR_TEST_THROTTLE_PERCENT, 50%% is neutral/stop.
+    (0%% is full reverse, 100%% is full forward.)
+    """
     raw_motors = list(dict.fromkeys(raw_motors))
     if not raw_motors:
         return
-    # One short zero burst plus a handful of frames so the ESCs see a stop.
+    neutral = 50.0
     for raw in raw_motors:
         try:
-            _hold(bridge, raw, 0.0, 0.0, rate_hz, clock, sleep)
+            _hold(bridge, raw, neutral, 0.0, rate_hz, clock, sleep, keepalive=keepalive)
         except Exception:  # noqa: BLE001 - best effort during cleanup
             pass
     extra = max(0, int(rounds) - 1)
     interval = max(1.0 / max(MIN_SAFE_RATE_HZ, float(rate_hz)), 0.02)
     for _ in range(extra):
+        if keepalive is not None:
+            try:
+                keepalive()
+            except Exception:  # noqa: BLE001
+                pass
         for raw in raw_motors:
             try:
-                bridge.send_command_int(**motor_test_command(raw, 0.0))
+                bridge.send_command_int(**motor_test_command(raw, neutral))
             except Exception:  # noqa: BLE001
                 pass
         sleep(min(interval, max(0.0, settle_s) or interval))
@@ -237,6 +281,7 @@ def run_motor_test(
     *,
     force_arm: bool = False,
     disarm: bool = True,
+    keepalive: Callable[[], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
     out: Callable[[str], None] = print,
@@ -277,6 +322,11 @@ def run_motor_test(
             bridge.arm(force=force_arm)
             deadline = clock() + 5.0
             while clock() < deadline:
+                if keepalive is not None:
+                    try:
+                        keepalive()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if bridge.get_state().armed:
                     break
                 sleep(0.2)
@@ -298,10 +348,18 @@ def run_motor_test(
             raw = plan.raw_index(motor)
             out(
                 f"[{index}/{total}] motor {motor} (raw output {raw}) "
-                f"at {plan.throttle_pct:g}% for {plan.duration_s:g}s"
+                f"at {plan.throttle_pct:g}% power "
+                f"(ArduSub {plan.ardusub_throttle_pct:g}%, 50=stop) for {plan.duration_s:g}s"
             )
             tested.append(raw)
-            _hold(bridge, raw, plan.throttle_pct, plan.duration_s, plan.rate_hz, clock, sleep)
+            _hold(bridge, raw, plan.ardusub_throttle_pct, plan.duration_s, plan.rate_hz, clock, sleep, keepalive=keepalive)
+
+            if not bridge.get_state().armed:
+                out("ERROR: vehicle disarmed during motor test (failsafe or safety check).")
+                for text in tracker.recent_texts():
+                    out(f"  autopilot: {text}")
+                out("Hint: wait ~10 s after a failed motor test before retrying.")
+                return 2
 
             failure = tracker.failure
             if failure is not None:
@@ -311,10 +369,11 @@ def run_motor_test(
                 return 2
 
             # Stop this motor before moving to the next one.
-            _hold(bridge, raw, 0.0, plan.settle_s, plan.rate_hz, clock, sleep)
+            # ArduSub motor-test 50% is neutral/stop (not 0%).
+            _hold(bridge, raw, 50.0, plan.settle_s, plan.rate_hz, clock, sleep, keepalive=keepalive)
 
         # Give every tested output a clean zero before disarming.
-        _stop_motors(bridge, tested, plan.rate_hz, plan.settle_s, clock, sleep)
+        _stop_motors(bridge, tested, plan.rate_hz, plan.settle_s, clock, sleep, keepalive=keepalive)
         out("Motor test complete.")
         return 0
     except KeyboardInterrupt:

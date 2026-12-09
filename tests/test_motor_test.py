@@ -9,6 +9,7 @@ from pilla.control.motor_test import (
     MotorTestPlan,
     motor_test_command,
     parse_motor_list,
+    power_to_ardusub_pct,
     run_motor_test,
 )
 
@@ -102,6 +103,20 @@ class MotorCommandTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             MotorTestPlan(motors=[1], throttle_pct=0.0)
 
+    def test_power_maps_around_neutral(self) -> None:
+        # ArduSub motor-test percent: 50 is neutral, forward > 50, reverse < 50.
+        self.assertEqual(power_to_ardusub_pct(0.0), 50.0)
+        self.assertEqual(power_to_ardusub_pct(10.0), 55.0)
+        self.assertEqual(power_to_ardusub_pct(100.0), 100.0)
+        self.assertEqual(power_to_ardusub_pct(10.0, reverse=True), 45.0)
+        self.assertEqual(power_to_ardusub_pct(100.0, reverse=True), 0.0)
+
+    def test_plan_reports_ardusub_throttle(self) -> None:
+        forward = MotorTestPlan(motors=[1], throttle_pct=20.0)
+        reverse = MotorTestPlan(motors=[1], throttle_pct=20.0, reverse=True)
+        self.assertEqual(forward.ardusub_throttle_pct, 60.0)
+        self.assertEqual(reverse.ardusub_throttle_pct, 40.0)
+
 
 class BridgeCommandIntTest(unittest.TestCase):
     def test_bridge_sends_motor_test_via_command_int(self) -> None:
@@ -153,16 +168,19 @@ class RunMotorTestTest(unittest.TestCase):
         self.assertGreaterEqual(bridge.disarm_calls, 1)
         self.assertGreater(len(bridge.sent), 0)
 
-        # First non-zero frames must target raw outputs 0 then 1.
-        nonzero = [kw for kw in bridge.sent if kw["param3"] > 0]
-        self.assertTrue(any(kw["param1"] == 0.0 for kw in nonzero))
-        self.assertTrue(any(kw["param1"] == 1.0 for kw in nonzero))
+        # Active frames must run around ArduSub neutral (50), not full reverse.
+        # 10% power -> ArduSub 55%.
+        active = [kw for kw in bridge.sent if kw["param3"] > 50.0]
+        self.assertTrue(any(kw["param1"] == 0.0 for kw in active))
+        self.assertTrue(any(kw["param1"] == 1.0 for kw in active))
+        self.assertTrue(all(abs(kw["param3"] - 55.0) < 1e-9 for kw in active))
         self.assertTrue(all(kw["y"] == MOTOR_TEST_ORDER_BOARD for kw in bridge.sent))
 
-        # Tested outputs get zero throttle on cleanup.
-        zeros = [kw for kw in bridge.sent if kw["param3"] == 0.0]
-        self.assertTrue(any(kw["param1"] == 0.0 for kw in zeros))
-        self.assertTrue(any(kw["param1"] == 1.0 for kw in zeros))
+        # Tested outputs get neutral (50) on cleanup, never full reverse (0).
+        neutral = [kw for kw in bridge.sent if kw["param3"] == 50.0]
+        self.assertTrue(any(kw["param1"] == 0.0 for kw in neutral))
+        self.assertTrue(any(kw["param1"] == 1.0 for kw in neutral))
+        self.assertFalse(any(kw["param3"] == 0.0 for kw in bridge.sent))
 
     def test_auto_mode_switches_to_manual_when_disarmed(self) -> None:
         bridge = FakeBridge(mode="AUTO")

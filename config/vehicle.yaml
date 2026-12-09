@@ -42,10 +42,10 @@ limits:
 # Props MUST be removed. ArduSub requires arming, so this command arms,
 # spins one motor at a time, then stops and disarms.
 motor_test:
-  throttle_pct: 10.0      # keep low on the bench
+  throttle_pct: 10.0      # power percent (50% = ArduSub neutral/stop)
   duration_s: 2.0         # seconds per motor
   rate_hz: 10.0           # ArduSub stops the test if commands are >0.5 s apart
-  settle_s: 0.6           # zero-throttle time between motors
+  settle_s: 0.6           # neutral/stop time between motors
 
 control:
   default_mode_manual: ALT_HOLD   # ALT_HOLD/DEPTH_HOLD on ArduSub; STABILIZE also ok

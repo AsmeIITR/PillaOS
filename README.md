@@ -367,7 +367,8 @@ PYTHONPATH=. python3 -m pilla.ui.cli motor-test --motors 1,3,5-8 --throttle 7 --
 Options:
 - `--motors` — `1-8`, `1,3,5`, or omit for all (default numbering is 1..N)
 - `--index-base {0,1}` — `1` (default) maps motor 1 to raw output 0; use `0` to send raw indices directly
-- `--throttle` — percent (default `motor_test.throttle_pct` in `config/vehicle.yaml`, 10%)
+- `--throttle` — power percent, 0-100 (default `motor_test.throttle_pct` in `config/vehicle.yaml`, 10%)
+- `--reverse` — spin in reverse instead of forward (for direction checks)
 - `--duration` / `--settle` / `--rate` — seconds per motor, stop time between motors, command rate
 - `--force-arm` — only if normal arming fails
 - `--yes` — skip the interactive `YES` confirmation
@@ -377,7 +378,15 @@ What it does:
 1. Asks you to remove props and type `YES` (unless `--yes`).
 2. Arms the vehicle (ArduSub requires armed for `DO_MOTOR_TEST`).
 3. Sends `MAV_CMD_DO_MOTOR_TEST` via `COMMAND_INT` at 10 Hz for each motor.
-4. Sends zero throttle between motors, then disarms in a `finally` block (also on Ctrl+C).
+4. Sends neutral/stop between motors, then disarms in a `finally` block (also on Ctrl+C).
+
+> **Throttle mapping:** Pilla's `--throttle` is actual power. ArduSub's
+> `MOTOR_TEST_THROTTLE_PERCENT` uses 50% = stop, 100% = full forward, 0% = full reverse.
+> So `--throttle 10` sends 55% to ArduSub, and `--throttle 10 --reverse` sends 45%.
+> This is why a raw 10% previously felt like full speed (it was ~80% reverse).
+
+> During the test Pilla also sends a neutral keepalive (RC override + `MANUAL_CONTROL`)
+> so ArduSub's pilot-input failsafe does not disarm mid-test on the bench.
 
 > ArduSub stops the test if commands are more than 0.5 s apart, disarms, and enforces a
 > 10 second cooldown. If you interrupt a run, wait ~10 s before retrying.

@@ -352,6 +352,7 @@ def cmd_motor_test(args: argparse.Namespace) -> int:
             rate_hz=rate,
             settle_s=settle,
             index_base=index_base,
+            reverse=bool(getattr(args, "reverse", False)),
         )
     except ValueError as exc:
         print(f"ERROR: {exc}")
@@ -377,10 +378,29 @@ def cmd_motor_test(args: argparse.Namespace) -> int:
 
     bridge = _bridge_from_cfg(cfg)
     try:
+        from pilla.comms.commands import neutral_rc
+        neutral = neutral_rc(cfg.get("control", {}))
+
+        def _keepalive() -> None:
+            # ArduSub can trigger FS_PILOT_INPUT ("Lost manual control") during a
+            # bench motor test because no pilot stick/RC input is arriving.
+            # Send neutral RC override + neutral MANUAL_CONTROL as keepalive.
+            # This does not change vehicle params and does not affect motor-test
+            # outputs (motor test writes outputs directly).
+            try:
+                bridge.send_rc_override(neutral)
+            except Exception:
+                pass
+            try:
+                bridge.send_manual_control(0, 0, 500, 0)
+            except Exception:
+                pass
+
         return run_motor_test(
             bridge,
             plan,
             force_arm=args.force_arm,
+            keepalive=_keepalive,
         )
     finally:
         bridge.close()
@@ -515,10 +535,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("motor-test", help="Spin each motor one-by-one (PROPS OFF)")
     s.add_argument("--motors", default=None, help="Motor numbers, e.g. '1-8' or '1,3,5' (default: all)")
-    s.add_argument("--throttle", type=float, default=None, help="Throttle percent (default: config, 10%%)")
+    s.add_argument("--throttle", type=float, default=None, help="Power percent, 0-100 (default: config, 10%%)")
     s.add_argument("--duration", type=float, default=None, help="Seconds per motor (default: config, 2s)")
     s.add_argument("--rate", type=float, default=None, help="Command rate in Hz (default: config, 10Hz)")
     s.add_argument("--settle", type=float, default=None, help="Stop/settle seconds between motors (default: 0.6s)")
+    s.add_argument("--reverse", action="store_true", help="Spin in reverse instead of forward")
     s.add_argument("--index-base", type=int, choices=(0, 1), default=1, help="Motor numbering base (default: 1)")
     s.add_argument("--force-arm", action="store_true", help="Use forced arming if normal arming fails")
     s.add_argument("--yes", action="store_true", help="Skip the interactive PROPS-OFF confirmation")
